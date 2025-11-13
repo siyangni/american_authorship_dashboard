@@ -1,0 +1,362 @@
+# Book Explorer Module
+# Interactive book browsing and filtering interface
+
+# Book Explorer UI
+bookExplorerUI <- function(id) {
+  ns <- NS(id)
+
+  fluidPage(
+    fluidRow(
+      # Filters sidebar
+      column(3,
+        box(
+          title = "Filters", status = "primary", solidHeader = TRUE,
+          width = NULL,
+
+          # Search with suggestions (titles and authors)
+          selectizeInput(ns("search_term"), "Search Books or Authors:",
+                         choices = NULL, multiple = FALSE,
+                         options = list(
+                           placeholder = "Type a title or author…",
+                           create = TRUE,
+                           maxOptions = 100,
+                           closeAfterSelect = TRUE
+                         )),
+
+          # Genre filter (with searchable multi-select)
+          shinyWidgets::pickerInput(ns("genre_filter"), "Genre:",
+                         choices = NULL, multiple = TRUE,
+                         options = list(
+                           `actions-box` = TRUE,
+                           `live-search` = TRUE,
+                           `live-search-placeholder` = "Search genres…",
+                           `selected-text-format` = "count > 2"
+                         )),
+
+          # Gender filter (updated for new database schema)
+          checkboxGroupInput(ns("gender_filter"), "Author Gender:",
+                           choices = list("Male" = "Male", "Female" = "Female"),
+                           selected = c("Male", "Female")),
+
+          # Year range
+          sliderInput(ns("year_range"), "Publication Year Range:",
+                     min = MIN_YEAR, max = MAX_YEAR,
+                     value = DEFAULT_YEAR_RANGE, step = 1,
+                     sep = ""),
+
+          # Publisher filter (with searchable multi-select)
+          shinyWidgets::pickerInput(ns("publisher_filter"), "Publisher:",
+                         choices = NULL, multiple = TRUE,
+                         options = list(
+                           `actions-box` = TRUE,
+                           `live-search` = TRUE,
+                           `live-search-placeholder` = "Search publishers…",
+                           `selected-text-format` = "count > 2"
+                         )),
+
+          br(),
+          actionButton(ns("reset_filters"), "Reset Filters",
+                      class = "btn-warning", width = "100%")
+        )
+      ),
+
+      # Main content
+      column(9,
+        # Results summary
+        fluidRow(
+          column(12,
+            uiOutput(ns("results_summary"))
+          )
+        ),
+
+        # Comparisons panel
+        fluidRow(
+          column(12,
+            box(
+              title = "Comparisons", status = "info", solidHeader = TRUE, width = NULL,
+              fluidRow(
+                column(12,
+                  div(class = "alert alert-secondary", style = "margin-bottom: 10px;",
+                    HTML("<strong>Tip:</strong> The <em>Publication Year Range</em> slider in Filters applies to both the Books list and the Comparisons below."))
+                )
+              ),
+              fluidRow(
+                column(4,
+                  selectizeInput(ns("cmp_book_title_1"), "Book Title A:", choices = NULL, multiple = FALSE,
+                    options = list(placeholder = "Select first book title...", create = FALSE))
+                ),
+                column(4,
+                  selectizeInput(ns("cmp_book_title_2"), "Book Title B:", choices = NULL, multiple = FALSE,
+                    options = list(placeholder = "Select second book title...", create = FALSE))
+                ),
+                column(4,
+                  selectizeInput(ns("cmp_binding"), "Binding Type:", choices = NULL, multiple = FALSE,
+                    options = list(placeholder = "Select binding type...", create = FALSE))
+                )
+              ),
+              div(style = "margin-top: 8px;",
+                actionButton(ns("cmp_run"), "Compare Titles (by Binding)", class = "btn-primary")
+              ),
+              br(),
+              fluidRow(
+                column(6, plotlyOutput(ns("cmp_plot"), height = "320px")),
+                column(6, DT::dataTableOutput(ns("cmp_table")))
+              )
+            )
+          )
+        ),
+
+        # Books table
+        fluidRow(
+          column(12,
+            box(
+              title = "Books", status = "primary", solidHeader = TRUE,
+              width = NULL,
+              DT::dataTableOutput(ns("books_table"))
+            )
+          )
+        )
+      )
+    )
+  )
+}
+
+# Book Explorer Server
+bookExplorerServer <- function(id) {
+  moduleServer(id, function(input, output, session) {
+
+    # Initialize filter options
+    observe({
+      filter_options <- safe_query(get_filter_options,
+                                  default_value = list(genres = data.frame(),
+                                                      publishers = data.frame(),
+                                                      genders = data.frame()))
+
+      # Update genre choices
+      if (nrow(filter_options$genres) > 0) {
+        genre_choices <- setNames(filter_options$genres$genre,
+                                 sapply(filter_options$genres$genre, clean_genre))
+        shinyWidgets::updatePickerInput(session, "genre_filter", choices = genre_choices)
+      }
+
+      # Update publisher choices
+      if (nrow(filter_options$publishers) > 0) {
+        publisher_choices <- setNames(filter_options$publishers$publisher,
+                                    filter_options$publishers$publisher)
+        shinyWidgets::updatePickerInput(session, "publisher_filter", choices = publisher_choices)
+      }
+    })
+
+    # Populate search suggestions (book titles and author surnames) and comparison inputs
+    observe({
+      titles <- safe_query(get_book_titles_with_year, default_value = data.frame())
+      authors <- safe_query(get_author_surnames, default_value = data.frame())
+
+      # Show first publication year next to titles
+      title_vec <- if (nrow(titles) > 0) {
+        if ("first_publication_year" %in% names(titles)) {
+          stats::setNames(titles$book_title, paste0(titles$book_title, " (", titles$first_publication_year, ")"))
+        } else {
+          titles$book_title
+        }
+      } else character(0)
+      author_vec <- if (nrow(authors) > 0) authors$author_surname else character(0)
+
+      # Combine titles (with year labels) and authors into suggestions
+      # For search_term, show labels (Title (Year)) but value should be the raw string searched against titles/authors.
+      if (is.list(title_vec)) {
+        # When title_vec is named, extract labels
+        title_labels <- unname(names(title_vec))
+        title_values <- unname(unlist(title_vec, use.names = FALSE))
+      } else {
+        title_labels <- title_vec
+        title_values <- title_vec
+      }
+      suggestions_labels <- sort(unique(c(title_labels, author_vec)))
+      updateSelectizeInput(session, "search_term", choices = suggestions_labels, server = TRUE)
+
+      # Fill comparison title inputs with labels, but values remain the plain title strings
+      cmp_choices <- if (is.list(title_vec)) stats::setNames(title_values, title_labels) else sort(unique(title_vec))
+      updateSelectizeInput(session, "cmp_book_title_1", choices = cmp_choices, server = TRUE)
+      updateSelectizeInput(session, "cmp_book_title_2", choices = cmp_choices, server = TRUE)
+
+      # Fill binding options
+      binding_states <- safe_query(get_binding_states, default_value = data.frame(binding = character(0)))
+      if (nrow(binding_states) > 0) {
+        bindings <- sort(unique(stringr::str_to_title(trimws(binding_states$binding))))
+        updateSelectizeInput(session, "cmp_binding", choices = stats::setNames(bindings, bindings), server = TRUE)
+      } else {
+        updateSelectizeInput(session, "cmp_binding", choices = character(0), server = TRUE)
+      }
+    })
+
+
+    # Reactive filtered data
+    filtered_books <- reactive({
+      safe_query(function() {
+        search_books(
+          search_term = input$search_term %||% "",
+          genre_filter = input$genre_filter,
+          gender_filter = input$gender_filter,
+          year_range = input$year_range %||% c(MIN_YEAR, MAX_YEAR),
+          publisher_filter = input$publisher_filter
+        )
+      },
+      default_value = data.frame(),
+      error_message = "Failed to load book data")
+    })
+
+    # Results summary
+    output$results_summary <- renderUI({
+      data <- filtered_books()
+      total_books <- nrow(data)
+      total_sales <- sum(data$total_sales, na.rm = TRUE)
+
+      div(
+        class = "alert alert-info",
+        style = "margin-bottom: 20px;",
+        h4(paste("Found", if(is.numeric(total_books)) format_number(total_books) else total_books, "books")),
+        p(class = "metric-emphasis", paste("Total sales:", if(is.numeric(total_sales)) format_number(total_sales) else total_sales, "copies"))
+      )
+    })
+
+    # Title vs Title comparison logic
+    cmp_results <- eventReactive(input$cmp_run, {
+      t1 <- input$cmp_book_title_1
+      t2 <- input$cmp_book_title_2
+      b  <- input$cmp_binding
+      if (is.null(t1) || t1 == "" || is.null(t2) || t2 == "") {
+        showNotification("Please select two book titles.", type = "warning")
+        return(data.frame())
+      }
+      if (is.null(b) || b == "") {
+        showNotification("Please choose a binding type.", type = "warning")
+        return(data.frame())
+      }
+      years <- input$year_range %||% c(MIN_YEAR, MAX_YEAR)
+      start_year <- years[1]; end_year <- years[2]
+
+      res_a <- safe_query(function() {
+        get_book_sales_by_title_binding(t1, b, start_year, end_year)
+      }, default_value = data.frame())
+      res_b <- safe_query(function() {
+        get_book_sales_by_title_binding(t2, b, start_year, end_year)
+      }, default_value = data.frame())
+
+      # Handle empty results gracefully with descriptive messages
+      if (nrow(res_a) == 0 && nrow(res_b) == 0) {
+        showNotification("No results for either title within the selected publication year range and binding.", type = "warning")
+        return(data.frame())
+      }
+      if (nrow(res_a) == 0) {
+        showNotification(paste0("No results for '", t1, "' (", b, ") in ", start_year, "-", end_year, "."), type = "message")
+      }
+      if (nrow(res_b) == 0) {
+        showNotification(paste0("No results for '", t2, "' (", b, ") in ", start_year, "-", end_year, "."), type = "message")
+      }
+
+      agg <- function(df) {
+        if (is.null(df) || nrow(df) == 0) return(data.frame(book_title = character(0), binding = character(0), total_sales = numeric(0)))
+        aggregate(total_sales ~ book_title + binding, df, sum)
+      }
+
+      a <- agg(res_a); a$selection <- "A"
+      b <- agg(res_b); b$selection <- "B"
+      out <- rbind(a, b)
+      if (nrow(out) == 0) return(data.frame()) else out
+    }, ignoreInit = TRUE)
+
+    output$cmp_plot <- renderPlotly({
+      results <- cmp_results()
+      if (is.null(results) || nrow(results) == 0) return(plotly_empty("No title comparison data available"))
+      plot_ly(results, x = ~book_title, y = ~total_sales, color = ~selection, type = "bar",
+        hovertemplate = "Title: %{x}<br>Sales: %{y:,}<extra></extra>") %>%
+        layout(title = paste0("Sales Comparison (", input$cmp_binding, ")"),
+          xaxis = list(title = "Book Title"), yaxis = list(title = "Total Sales"))
+    })
+
+    output$cmp_table <- DT::renderDataTable({
+      results <- cmp_results()
+      if (is.null(results) || nrow(results) == 0) {
+        return(DT::datatable(data.frame(Message = "No comparison data"), options = list(dom = 't')))
+      }
+      DT::datatable(results, options = list(pageLength = 10, scrollX = TRUE), rownames = FALSE)
+    })
+
+    # Books table
+    output$books_table <- DT::renderDataTable({
+      data <- filtered_books()
+
+      if (nrow(data) == 0) {
+        return(DT::datatable(
+          data.frame(Message = "No books found matching your criteria"),
+          options = list(dom = 't')
+        ))
+      }
+
+      # Prepare display data
+      display_data <- data %>%
+        select(
+          Author = author_surname,
+          Title = book_title,
+          Genre = genre,
+          Gender = gender,
+          Publisher = publisher,
+          `Pub. Year` = publication_year,
+          Binding = binding,
+          `Retail Price` = retail_price,
+          `Royalty Rate` = royalty_rate,
+          `Total Sales` = total_sales,
+          `Sales Years` = years_with_sales
+        ) %>%
+        mutate(
+          Genre = clean_genre(Genre),
+          Gender = clean_gender(Gender),
+          `Retail Price` = ifelse(is.na(`Retail Price`), "N/A",
+                                 paste0("$", sprintf("%.2f", `Retail Price`))),
+          `Royalty Rate` = ifelse(is.na(`Royalty Rate`), "N/A",
+                                 paste0(round(`Royalty Rate` * 100, 1), "%")),
+          `Total Sales` = ifelse(is.na(`Total Sales`) | !is.numeric(`Total Sales`) | `Total Sales` == 0,
+                                "0",
+                                format_number(`Total Sales`))
+        )
+
+      DT::datatable(
+        display_data,
+        options = list(
+          pageLength = 25,
+          scrollX = TRUE,
+          order = list(list(5, 'desc')),  # Sort by Pub. Year desc
+          columnDefs = list(
+            list(className = "dt-center", targets = c(3, 5, 6, 7, 8, 9, 10)),
+            list(width = "150px", targets = 1),  # Title column
+            list(width = "100px", targets = c(4, 5))  # Publisher, Year
+          )
+        ),
+        rownames = FALSE,
+        filter = 'top'
+      ) %>%
+        DT::formatStyle(
+          'Total Sales',
+          backgroundColor = DT::styleInterval(
+            cuts = c(1000, 5000, 20000),
+            values = c('white', '#e6f0fa', '#cfe3f7', '#b9d6f3')
+          ),
+          color = DT::styleEqual(
+            levels = unique(display_data$`Total Sales`),
+            values = rep('#0b2239', length(unique(display_data$`Total Sales`)))
+          )
+        )
+    })
+
+    # Reset filters
+    observeEvent(input$reset_filters, {
+      updateSelectizeInput(session, "search_term", selected = "")
+      shinyWidgets::updatePickerInput(session, "genre_filter", selected = character(0))
+      updateCheckboxGroupInput(session, "gender_filter", selected = c("Male", "Female"))
+      updateSliderInput(session, "year_range", value = DEFAULT_YEAR_RANGE)
+      shinyWidgets::updatePickerInput(session, "publisher_filter", selected = character(0))
+    })
+
+  })
+}
